@@ -1,0 +1,697 @@
+diff --git a/installer/mikuda.nsi b/installer/mikuda.nsi
+index cc9e3c8..13f470d 100644
+--- a/installer/mikuda.nsi
++++ b/installer/mikuda.nsi
+@@ -22,11 +22,11 @@ InstallDir "$LOCALAPPDATA\Programs\Mikuda"
+ RequestExecutionLevel user
+ SetCompressor /SOLID lzma
+ ManifestDPIAware true
+-BrandingText "Mikuda ${VERSION} beta"
++BrandingText "Mikuda ${VERSION} beta, modified build"
+ 
+ VIProductVersion "${VERSION}.0"
+ VIAddVersionKey "ProductName" "Mikuda"
+-VIAddVersionKey "FileDescription" "Mikuda installer"
++VIAddVersionKey "FileDescription" "Mikuda installer (modified build)"
+ VIAddVersionKey "FileVersion" "${VERSION}"
+ VIAddVersionKey "ProductVersion" "${VERSION}"
+ VIAddVersionKey "LegalCopyright" "MIT License"
+@@ -35,7 +35,7 @@ VIAddVersionKey "LegalCopyright" "MIT License"
+ !define MUI_UNICON "..\assets\mikuda.ico"
+ !define MUI_ABORTWARNING
+ !define MUI_WELCOMEPAGE_TITLE "Install Mikuda"
+-!define MUI_WELCOMEPAGE_TEXT "Mikuda is a voice assistant that floats on your desktop. This is a beta: some parts are not tested on many computers yet.$\r$\n$\r$\nTouch the mouse or keyboard and Mikuda pauses. Press Esc twice and it stops.$\r$\n$\r$\nIt is installed only for you and needs no administrator."
++!define MUI_WELCOMEPAGE_TEXT "This is a modified build, not an official release: it adds Always listen and uses the best Claude model. This is a beta: some parts are not tested on many computers yet.$\r$\n$\r$\nTouch the mouse or keyboard and Mikuda pauses. Press Esc twice and it stops.$\r$\n$\r$\nIt is installed only for you and needs no administrator."
+ !define MUI_FINISHPAGE_RUN
+ !define MUI_FINISHPAGE_RUN_TEXT "Open Mikuda"
+ !define MUI_FINISHPAGE_RUN_FUNCTION OpenMikuda
+@@ -121,7 +121,7 @@ Section "Mikuda"
+   WriteRegStr HKCU "${UNINSTALL}" "DisplayName" "Mikuda"
+   WriteRegStr HKCU "${UNINSTALL}" "DisplayVersion" "${VERSION}"
+   WriteRegStr HKCU "${UNINSTALL}" "DisplayIcon" "$INSTDIR\mikuda.exe"
+-  WriteRegStr HKCU "${UNINSTALL}" "Publisher" "Ferdous Mikdad"
++  WriteRegStr HKCU "${UNINSTALL}" "Publisher" "Modified build of Mikuda by Ferdous Mikdad"
+   WriteRegStr HKCU "${UNINSTALL}" "InstallLocation" "$INSTDIR"
+   WriteRegStr HKCU "${UNINSTALL}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+   WriteRegStr HKCU "${UNINSTALL}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
+diff --git a/src/brain/claude_code.rs b/src/brain/claude_code.rs
+index b5cfea2..2ac97b4 100644
+--- a/src/brain/claude_code.rs
++++ b/src/brain/claude_code.rs
+@@ -18,7 +18,7 @@ use serde_json::{Value, json};
+ 
+ use super::{
+     Ending, ForRequest, Past, Watch, on_path, program,
+-    quick::{CLEVER_CODE, QUICK_CODE},
++    quick::{BEST_CODE, CLEVER_CODE, QUICK_CODE},
+     work::{self, TURN},
+ };
+ use crate::{
+@@ -179,12 +179,23 @@ impl Drop for Note {
+     }
+ }
+ 
++/// The model for simple requests, and the one for the rest. One model for
++/// both also saves the switch between them.
++fn models(system: &dyn System) -> (&'static str, &'static str) {
++    if crate::settings::get(system, "claude_model").as_deref() == Some("auto") {
++        (QUICK_CODE, CLEVER_CODE)
++    } else {
++        (BEST_CODE, BEST_CODE)
++    }
++}
++
+ fn command(
+     file: &Path,
+     about: &str,
+     session: Option<&str>,
+     tools: Option<&Path>,
+     names: &[&str],
++    model: &str,
+     effort: &str,
+ ) -> Command {
+     let mut command = Command::new(file);
+@@ -193,7 +204,7 @@ fn command(
+         // Messages arrive one by one, while it stays open.
+         .args(["--input-format", "stream-json"])
+         .arg("--include-partial-messages")
+-        .args(["--model", CLEVER_CODE, "--effort", effort])
++        .args(["--model", model, "--effort", effort])
+         // None of its own tools, no plugins, no personal or project settings.
+         .args(["--tools", "", "--setting-sources", ""])
+         .args(["--strict-mcp-config", "--disable-slash-commands"])
+@@ -288,7 +299,9 @@ impl ClaudeCode {
+         }
+         let tools = inside.as_ref().map(|(_, note)| note.0.as_path());
+         let file = find().ok_or("Claude Code is not installed.")?;
+-        let mut running = command(&file, about, self.session.as_deref(), tools, &TOOLS, "low")
++        let (_, model) = models(&*self.system);
++        let session = self.session.as_deref();
++        let mut running = command(&file, about, session, tools, &TOOLS, model, "low")
+             // Away from any project.
+             .current_dir(&folder)
+             .stdin(Stdio::piped())
+@@ -312,7 +325,7 @@ impl ClaudeCode {
+             lines,
+             about: about.into(),
+             acts,
+-            model: CLEVER_CODE,
++            model,
+             _inside: inside,
+         });
+         Ok(())
+@@ -365,7 +378,8 @@ impl ClaudeCode {
+         // A simple request goes to the quick model, the rest to the clever one.
+         // If the switch fails, the model it has does the work.
+         let quick = hands.as_ref().is_some_and(|hands| hands.wants_quick());
+-        self.switch(if quick { QUICK_CODE } else { CLEVER_CODE });
++        let (simple, clever) = models(&*self.system);
++        self.switch(if quick { simple } else { clever });
+         let Some(warm) = self.warm.as_mut() else {
+             return Err("Claude Code could not be started.".into());
+         };
+@@ -389,7 +403,7 @@ impl ClaudeCode {
+             && hands.wants_step_up()
+         {
+             hands.step_up();
+-            self.switch(CLEVER_CODE);
++            self.switch(clever);
+             ending.finished = false;
+             let mut again = format!("{}\n\nThe request: {request}", work::TAKE_OVER);
+             if let Ok(glance) = hands.glance(ticket) {
+@@ -588,6 +602,7 @@ pub fn job(
+         None,
+         Some(&note.0),
+         &crate::job::tools::TOOLS,
++        models(system).1,
+         "medium",
+     )
+     // Away from any project, and from the job's folder too: it reaches the
+@@ -668,6 +683,7 @@ mod tests {
+             Some("12"),
+             Some(Path::new("tools.json")),
+             &TOOLS,
++            CLEVER_CODE,
+             "low",
+         );
+         let words: Vec<String> = command
+@@ -694,6 +710,18 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn the_best_model_does_everything_unless_the_user_wants_a_quick_one() {
++        let dir = tempfile::tempdir().unwrap();
++        let desk = crate::pretend::Pretend::new();
++        desk.world().folder = Some(dir.path().to_owned());
++        assert_eq!(models(&desk), (BEST_CODE, BEST_CODE));
++        crate::brain::choose(&desk, &["claude-model", "auto"]).unwrap();
++        assert_eq!(models(&desk), (QUICK_CODE, CLEVER_CODE));
++        crate::brain::choose(&desk, &["claude-model", "best"]).unwrap();
++        assert_eq!(models(&desk), (BEST_CODE, BEST_CODE));
++    }
++
+     #[test]
+     fn its_lines_are_understood() {
+         let words = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi"}}}"#;
+diff --git a/src/brain/mod.rs b/src/brain/mod.rs
+index 054a305..d30a32e 100644
+--- a/src/brain/mod.rs
++++ b/src/brain/mod.rs
+@@ -294,6 +294,15 @@ fn gemini_key(system: &dyn System) -> Option<Secret> {
+ pub fn choose(system: &dyn System, words: &[&str]) -> Result<String, String> {
+     let choice = match words {
+         [] => return Ok(list(system)),
++        ["claude-model", which @ ("best" | "auto")] => {
++            settings::set(system, &[("claude_model", Some((*which).into()))])?;
++            return Ok(if *which == "best" {
++                "Claude Code uses its best model for everything."
++            } else {
++                "Claude Code uses a quick model for simple requests, and a clever one for the rest."
++            }
++            .into());
++        }
+         ["claude-code"] if claude_code::find().is_none() => {
+             return Err("Claude Code is not installed.".into());
+         }
+@@ -320,7 +329,7 @@ pub fn choose(system: &dyn System, words: &[&str]) -> Result<String, String> {
+         }
+         _ => {
+             return Err(
+-                "Use: mikuda brain [claude-code | codex | claude | gemini [model] | gemini-live | \
++                "Use: mikuda brain [claude-code | claude-model best|auto | codex | claude | gemini [model] | gemini-live | \
+                  local <folder>]"
+                     .into(),
+             );
+diff --git a/src/brain/quick.rs b/src/brain/quick.rs
+index 8272b5f..601e271 100644
+--- a/src/brain/quick.rs
++++ b/src/brain/quick.rs
+@@ -5,6 +5,8 @@
+ /// Claude Code's names for its models.
+ pub const QUICK_CODE: &str = "haiku";
+ pub const CLEVER_CODE: &str = "sonnet";
++/// Used for everything, unless the user chose "auto".
++pub const BEST_CODE: &str = "opus";
+ /// The Claude API's names.
+ pub const QUICK_API: &str = "claude-haiku-5-5";
+ 
+diff --git a/src/setting_words.rs b/src/setting_words.rs
+index 2807133..f75ffa0 100644
+--- a/src/setting_words.rs
++++ b/src/setting_words.rs
+@@ -543,10 +543,14 @@ pub fn apply(change: Change, here: &Here) -> Done {
+             }
+             if let Some(controls) = here.controls {
+                 controls.wake.store(false, Ordering::Relaxed);
++                controls.always.store(false, Ordering::Relaxed);
+             }
+             saved(
+                 here,
+-                &[("wake_word", Some("off".into()))],
++                &[
++                    ("wake_word", Some("off".into())),
++                    ("always_listen", Some("off".into())),
++                ],
+                 "The wake word is off. Hold the talk key to speak.",
+             )
+         }
+diff --git a/src/settings.rs b/src/settings.rs
+index 3e18b2f..2eb222b 100644
+--- a/src/settings.rs
++++ b/src/settings.rs
+@@ -17,12 +17,17 @@ use crate::system::System;
+ const FILE: &str = "settings.toml";
+ const BROKEN: &str = "settings.broken.toml";
+ /// The names there may be, in the order they are written.
+-pub const NAMES: [&str; 24] = [
++pub const NAMES: [&str; 26] = [
+     "brain",
+     // Models the user connected, one a line: see `brain::link`.
+     "links",
+     "models_folder",
++    // Which Claude models Claude Code uses: "best", or "auto" for a quick one
++    // for simple requests.
++    "claude_model",
+     "wake_word",
++    // "on" when requests need no name: see `voice::Controls::always`.
++    "always_listen",
+     "speak",
+     "voice",
+     "talk_key",
+diff --git a/src/ui/wording.rs b/src/ui/wording.rs
+index da6ecce..06f9fd6 100644
+--- a/src/ui/wording.rs
++++ b/src/ui/wording.rs
+@@ -67,6 +67,8 @@ pub fn question(what: &str, tab: bool) -> String {
+ pub const HEARD_NOTHING: &str = "I did not hear any words.";
+ /// Said once when words came while another app played sound.
+ pub const SAY_NAME: &str = "Sound is playing, so say \"Mikuda\" first.";
++/// Said after "bye" while it always listens.
++pub const ASLEEP: &str = "Okay. Say \"Hey Mikuda\" when you need me.";
+ pub const NO_MICROPHONE: &str =
+     "I cannot hear your microphone. Is it plugged in, and am I allowed to use it?";
+ pub const NO_EARS: &str = "My ears stopped working. Try again.";
+diff --git a/src/voice/heard.rs b/src/voice/heard.rs
+index f403d18..a4cb2be 100644
+--- a/src/voice/heard.rs
++++ b/src/voice/heard.rs
+@@ -267,6 +267,8 @@ pub struct How {
+     pub held: bool,
+     /// It began while a follow-up needed no name.
+     pub follow: bool,
++    /// Only "always listen" made the name unneeded: no conversation is open.
++    pub unasked: bool,
+     /// A follow-up was open, but another app played sound, so the name was
+     /// needed after all.
+     pub drowned: bool,
+@@ -331,6 +333,14 @@ impl Ears {
+             }
+             Some(rest) => Some(Self::order(rest)),
+             None if how.held || armed || (busy && is_stop(&text)) => Some(Self::order(&text)),
++            // One word out of nowhere is more often noise than a request.
++            None if how.unasked
++                && words_of(&text).len() < 2
++                && !is_bye(&text)
++                && !is_stop(&text) =>
++            {
++                None
++            }
+             None if how.follow && !is_filler(&text) && !is_echo(&text, own) => {
+                 Some(Self::order(&text))
+             }
+diff --git a/src/voice/mod.rs b/src/voice/mod.rs
+index 9b7650a..5989892 100644
+--- a/src/voice/mod.rs
++++ b/src/voice/mod.rs
+@@ -237,6 +237,8 @@ struct Unchecked {
+ /// What the app window can change while Mikuda runs.
+ pub struct Controls {
+     pub wake: AtomicBool,
++    /// With `wake`: requests need no name, as in a follow-up that stays open.
++    pub always: AtomicBool,
+     pub speak: AtomicBool,
+     /// Down and up, as the talk key does.
+     talk: Mutex<Option<Sender<bool>>>,
+@@ -258,6 +260,7 @@ impl Controls {
+     pub fn for_tests(system: Arc<dyn System>, wake: bool, speak: bool) -> Self {
+         Self {
+             wake: AtomicBool::new(wake),
++            always: AtomicBool::new(false),
+             speak: AtomicBool::new(speak),
+             talk: Mutex::new(None),
+             can_speak: true,
+@@ -317,6 +320,8 @@ struct Voice {
+     count: u64,
+     /// Until when a follow-up needs no name.
+     follow: Option<Duration>,
++    /// The user said bye: even "always listen" waits for the name.
++    asleep: bool,
+     /// Until when another app's sound counts as playing: then even a
+     /// follow-up needs the name, so a video cannot start work.
+     others_until: Option<Duration>,
+@@ -379,6 +384,8 @@ impl Voice {
+                 self.forget();
+             }
+         }
++        // Switched on again, it listens at once.
++        self.asleep &= wake && self.switches.always.load(Ordering::Relaxed);
+         if let Some(mouth) = &self.mouth {
+             mouth.mute(!self.switches.speak.load(Ordering::Relaxed));
+         }
+@@ -638,10 +645,12 @@ impl Voice {
+ 
+         let step = self.splitter.push(piece);
+         if step == Some(Step::Began) {
++            let open = self.follow.is_some() || self.always_open();
+             let how = How {
+                 held: false,
+-                follow: self.follow.is_some() && !self.active(audible) && !self.others_play(now),
+-                drowned: self.follow.is_some() && self.others_play(now),
++                follow: open && !self.active(audible) && !self.others_play(now),
++                unasked: self.follow.is_none(),
++                drowned: open && self.others_play(now),
+                 over: audible,
+                 began: now,
+             };
+@@ -822,6 +831,7 @@ impl Voice {
+         match meant {
+             Some(heard::Voice::Command(request)) => self.request(request, now),
+             Some(heard::Voice::Listening) => {
++                self.asleep = false;
+                 self.quiet();
+                 if let Some(mouth) = &self.mouth {
+                     mouth.warm();
+@@ -836,6 +846,10 @@ impl Voice {
+                 self.quiet();
+                 self.follow = None;
+                 self.ears.armed_until = None;
++                if self.wake && self.switches.always.load(Ordering::Relaxed) && !self.asleep {
++                    self.asleep = true;
++                    self.panel.tell(wording::ASLEEP);
++                }
+             }
+             None if how.held => self.panel.tell(wording::HEARD_NOTHING),
+             // Words while a video played: perhaps the user, so say why once.
+@@ -848,6 +862,7 @@ impl Voice {
+     }
+ 
+     fn request(&mut self, request: String, now: Duration) {
++        self.asleep = false;
+         self.quiet();
+         if let Some(mouth) = &self.mouth {
+             mouth.warm();
+@@ -920,10 +935,20 @@ impl Voice {
+         }
+     }
+ 
+-    /// While a follow-up is open, look every so often whether another app
++    /// Whether "always listen" makes the name unneeded now. Not after the user
++    /// stopped or took over: then talk in the room must not start work again.
++    fn always_open(&self) -> bool {
++        self.wake
++            && !self.asleep
++            && self.switches.always.load(Ordering::Relaxed)
++            && matches!(self.guard.state(), State::Ready | State::Listening)
++    }
++
++    /// While no name is needed, look every so often whether another app
+     /// plays sound.
+     fn look_at_others(&mut self, now: Duration) {
+-        if self.follow.is_none() || now.saturating_sub(self.others_looked) < OTHERS_LOOK {
++        let open = self.follow.is_some() || self.always_open();
++        if !open || now.saturating_sub(self.others_looked) < OTHERS_LOOK {
+             return;
+         }
+         self.others_looked = now;
+@@ -968,7 +993,8 @@ impl Voice {
+         } else if !wanted && self.listening {
+             self.listening = self.guard.listen(false);
+         }
+-        let shown = held || ((armed || follow || learning) && self.splitter.talking());
++        let open = armed || follow || learning || self.always_open();
++        let shown = held || (open && self.splitter.talking());
+         self.panel
+             .hearing(shown.then_some((self.level * 500.0).min(100.0) as u8));
+     }
+@@ -1075,6 +1101,7 @@ pub fn start(
+     );
+     let controls = Arc::new(Controls {
+         wake: AtomicBool::new(settings.wake),
++        always: AtomicBool::new(settings.always),
+         speak: AtomicBool::new(settings.speak),
+         talk: Mutex::new(Some(press)),
+         can_speak: mouth.is_some(),
+@@ -1129,6 +1156,7 @@ impl Voice {
+             wake,
+             switches: Arc::new(Controls {
+                 wake: AtomicBool::new(wake),
++                always: AtomicBool::new(false),
+                 speak: AtomicBool::new(true),
+                 talk: Mutex::new(None),
+                 can_speak: false,
+@@ -1158,6 +1186,7 @@ impl Voice {
+             waiting: Vec::new(),
+             count: 0,
+             follow: None,
++            asleep: false,
+             others_until: None,
+             others_looked: Duration::ZERO,
+             told_name: false,
+diff --git a/src/voice/settings.rs b/src/voice/settings.rs
+index b210929..096549f 100644
+--- a/src/voice/settings.rs
++++ b/src/voice/settings.rs
+@@ -49,6 +49,8 @@ impl TalkKey {
+ pub struct Settings {
+     /// Listen for "Hey Mikuda". The microphone is open all the time then.
+     pub wake: bool,
++    /// Every request counts, also without the name. Needs `wake`.
++    pub always: bool,
+     /// Say the answers aloud.
+     pub speak: bool,
+     pub boy: bool,
+@@ -60,6 +62,7 @@ impl Default for Settings {
+     fn default() -> Self {
+         Self {
+             wake: false,
++            always: false,
+             speak: true,
+             boy: false,
+             key: "ctrl+space".into(),
+@@ -71,7 +74,15 @@ impl Settings {
+     /// Change one thing. False if the words mean nothing.
+     fn set(&mut self, words: &[&str]) -> bool {
+         match words {
+-            ["wake", on @ ("on" | "off")] => self.wake = *on == "on",
++            ["wake", on @ ("on" | "off")] => {
++                self.wake = *on == "on";
++                self.always &= self.wake;
++            }
++            ["always", on @ ("on" | "off")] => {
++                self.always = *on == "on";
++                // It hears nothing by itself with the microphone closed.
++                self.wake |= self.always;
++            }
+             ["speak", on @ ("on" | "off")] => self.speak = *on == "on",
+             [who @ ("girl" | "boy")] => self.boy = *who == "boy",
+             ["key", key] if TalkKey::read(key).is_some() => self.key = key.to_ascii_lowercase(),
+@@ -88,6 +99,7 @@ impl Settings {
+         if let Some(wake) = saved::on(system, "wake_word") {
+             settings.wake = wake;
+         }
++        settings.always = settings.wake && saved::on(system, "always_listen") == Some(true);
+         if let Some(speak) = saved::on(system, "speak") {
+             settings.speak = speak;
+         }
+@@ -119,6 +131,7 @@ impl Settings {
+             system,
+             &[
+                 ("wake_word", Some(self.wake.to_string())),
++                ("always_listen", Some(self.always.to_string())),
+                 ("speak", Some(self.speak.to_string())),
+                 ("voice", Some(if self.boy { "boy" } else { "girl" }.into())),
+                 ("talk_key", Some(self.key.clone())),
+@@ -127,7 +140,10 @@ impl Settings {
+     }
+ 
+     fn in_words(&self, speaks: bool) -> String {
+-        let wake = if self.wake {
++        let wake = if self.always {
++            "Always listening is on: no name is needed, and the microphone is open while Mikuda \
++             runs. Say \"bye\" to make it wait for its name."
++        } else if self.wake {
+             "\"Hey Mikuda\" is on: the microphone is open while Mikuda runs."
+         } else {
+             "\"Hey Mikuda\" is off: the microphone opens only when you tap or hold the key."
+@@ -148,7 +164,8 @@ impl Settings {
+ 
+ /// `mikuda voice`: show how it is set, or change one thing.
+ pub fn choose(system: &dyn System, words: &[&str]) -> Result<String, String> {
+-    const USE: &str = "mikuda voice [wake on|off | speak on|off | girl | boy | key ctrl+space]";
++    const USE: &str =
++        "mikuda voice [wake on|off | always on|off | speak on|off | girl | boy | key ctrl+space]";
+     let mut settings = Settings::saved(system);
+     if words.is_empty() {
+         let missing = match super::missing(system) {
+@@ -192,11 +209,22 @@ mod tests {
+         assert!(!Settings::saved(&desk).wake);
+     }
+ 
++    #[test]
++    fn listening_always_needs_the_microphone() {
++        let mut settings = Settings::default();
++        assert!(!settings.always);
++        assert!(settings.set(&["always", "on"]));
++        assert!(settings.wake && settings.always);
++        assert!(settings.set(&["wake", "off"]));
++        assert!(!settings.wake && !settings.always);
++    }
++
+     #[test]
+     fn choices_are_read_back_as_written() {
+         let mut settings = Settings::default();
+         for words in [
+             &["wake", "on"][..],
++            &["always", "on"],
+             &["speak", "off"],
+             &["boy"],
+             &["key", "Alt+M"],
+diff --git a/src/voice/tests.rs b/src/voice/tests.rs
+index 038130d..3a1a2f5 100644
+--- a/src/voice/tests.rs
++++ b/src/voice/tests.rs
+@@ -998,3 +998,92 @@ fn the_chosen_microphone_is_opened_and_a_new_choice_reopens_it() {
+     rig.sound(QUIET, 5);
+     assert_eq!(rig.desk.world().microphone_device, None);
+ }
++
++/// Listening always, with nothing said yet.
++fn always() -> Rig {
++    let rig = rig(true);
++    rig.voice.switches.always.store(true, Ordering::Relaxed);
++    rig
++}
++
++#[test]
++fn always_listening_needs_no_name_however_long_it_was_quiet() {
++    let mut rig = always();
++    assert_eq!(rig.says("Open Figma.").as_deref(), Some("Open Figma"));
++    rig.answers("Done.");
++    rig.loud.end();
++    // Far longer than a follow-up stays open.
++    rig.sound(QUIET, 3000);
++    assert_eq!(rig.guard.state(), State::Ready);
++    let next = rig.says("Open the calculator.");
++    assert_eq!(next.as_deref(), Some("Open the calculator"));
++    // The name still works, and is not part of the request.
++    rig.sound(QUIET, 3000);
++    let named = rig.says("Hey Mikuda, open Figma.");
++    assert_eq!(named.as_deref(), Some("open Figma"));
++}
++
++#[test]
++fn always_listening_ignores_noise_and_single_words() {
++    let mut rig = always();
++    for noise in [
++        "Thank you.",
++        "Thanks for watching!",
++        "[BLANK_AUDIO]",
++        "So.",
++        "Okay.",
++    ] {
++        assert_eq!(rig.says(noise), None, "{noise}");
++    }
++}
++
++#[test]
++fn always_listening_waits_for_the_name_after_bye() {
++    let mut rig = always();
++    assert_eq!(rig.says("Bye."), None);
++    assert_eq!(rig.panel.told(), Some(crate::ui::wording::ASLEEP));
++    assert_eq!(rig.says("Open the door."), None, "not for Mikuda");
++    assert!(rig.says("Hey Mikuda, open Figma.").is_some());
++    rig.sound(QUIET, 3000);
++    assert!(rig.says("Open the calculator.").is_some(), "awake again");
++}
++
++#[test]
++fn always_listening_does_not_obey_a_video() {
++    let mut rig = always();
++    rig.desk.world().others_playing = true;
++    rig.sound(QUIET, 20);
++    assert_eq!(rig.says("Delete everything in this folder."), None);
++    assert_eq!(rig.panel.told(), Some(crate::ui::wording::SAY_NAME));
++    assert!(rig.says("Mikuda, what day is it?").is_some());
++}
++
++#[test]
++fn always_listening_stays_out_of_the_way_after_a_stop_or_taking_over() {
++    let mut rig = always();
++    rig.guard.begin(Source::User).unwrap();
++    rig.tick();
++    // While it works, talk in the room changes nothing.
++    assert_eq!(rig.says("I think we can close it."), None);
++    rig.desk.now_happens(user(Hand::Press {
++        on_mikuda: false,
++        at: (0, 0),
++    }));
++    rig.sound(QUIET, 100);
++    assert_eq!(rig.guard.state(), State::Paused);
++    assert_eq!(rig.says("I think we can close it."), None);
++    assert_eq!(rig.guard.state(), State::Paused);
++    assert!(rig.says("Hey Mikuda, close it.").is_some());
++
++    let mut rig = always();
++    rig.guard.begin(Source::User).unwrap();
++    assert_eq!(rig.says("Stop!"), None);
++    assert_eq!(rig.guard.state(), State::Stopped);
++    assert_eq!(rig.says("Go on with it."), None);
++}
++
++#[test]
++fn always_listening_is_off_until_the_user_wants_it() {
++    let mut rig = rig(true);
++    assert_eq!(rig.says("Open Figma."), None);
++}
+diff --git a/src/window/mod.rs b/src/window/mod.rs
+index 6efb7f1..2960422 100644
+--- a/src/window/mod.rs
++++ b/src/window/mod.rs
+@@ -592,6 +592,8 @@ impl Window {
+                 "ready": true,
+                 "why": null,
+                 "wake": controls.wake.load(Ordering::Relaxed),
++                "always": controls.wake.load(Ordering::Relaxed)
++                    && controls.always.load(Ordering::Relaxed),
+                 "speak": controls.speak.load(Ordering::Relaxed),
+                 "canSpeak": controls.can_speak && voice::can_say(&**system),
+                 "id": controls.id.view(),
+@@ -1042,21 +1044,25 @@ impl Window {
+                 let Some(controls) = controls else {
+                     return Answer::text(409, "Voice is not ready.");
+                 };
+-                let (name, on) = match line {
+-                    "wake on" => ("wake_word", true),
+-                    "wake off" => ("wake_word", false),
+-                    "speak on" => ("speak", true),
+-                    "speak off" => ("speak", false),
++                let wake = ("wake_word", &controls.wake);
++                let always = ("always_listen", &controls.always);
++                // Listening always needs the open microphone of the wake word.
++                let (switches, on) = match line {
++                    "wake on" => (vec![wake], true),
++                    "wake off" => (vec![always, wake], false),
++                    "always on" => (vec![wake, always], true),
++                    "always off" => (vec![always], false),
++                    "speak on" => (vec![("speak", &controls.speak)], true),
++                    "speak off" => (vec![("speak", &controls.speak)], false),
+                     _ => return Answer::text(404, "I do not know that switch."),
+                 };
+-                let switch = if name == "speak" {
+-                    &controls.speak
+-                } else {
+-                    &controls.wake
+-                };
+-                switch.store(on, Ordering::Relaxed);
+                 let word = if on { "on" } else { "off" };
+-                match settings::set(&**system, &[(name, Some(word.into()))]) {
++                let mut changes = Vec::new();
++                for (name, switch) in switches {
++                    switch.store(on, Ordering::Relaxed);
++                    changes.push((name, Some(word.into())));
++                }
++                match settings::set(&**system, &changes) {
+                     Ok(()) => Answer::text(200, ""),
+                     Err(why) => Answer::text(409, &why),
+                 }
+diff --git a/src/window/page.html b/src/window/page.html
+index 421e0ef..099fe08 100644
+--- a/src/window/page.html
++++ b/src/window/page.html
+@@ -663,6 +663,7 @@ body.quick .ways button svg { display: none; }
+         <div class="filesbox" id="setfiles"></div>
+         <div class="card">
+           <div class="switch"><span>Wake word<br><span class="quiet small">Say "Mikuda" to start talking.</span></span><button id="wake" type="button" role="switch" aria-checked="false" aria-label="Wake word"></button></div>
++          <div class="switch"><span>Always listen<br><span class="quiet small">No name needed. Say "bye" to make it wait for its name. Turn it off before calls.</span></span><button id="always" type="button" role="switch" aria-checked="false" aria-label="Always listen"></button></div>
+           <div class="switch"><span>Speak answers<br><span class="quiet small" id="speakwhy">Replies are read out loud.</span></span><button id="speak" type="button" role="switch" aria-checked="false" aria-label="Speak answers"></button></div>
+         </div>
+         <div class="card" id="setvoice"></div>
+@@ -1428,7 +1429,7 @@ function show(now) {
+   }
+   if (trying && now.problem && $("trysaid")) { $("trysaid").textContent = now.problem; }
+   const voice = now.voice;
+-  for (const id of ["wake", "speak"]) {
++  for (const id of ["wake", "always", "speak"]) {
+     $(id).disabled = !voice.ready || (id === "speak" && !voice.canSpeak);
+     $(id).setAttribute("aria-checked", !$(id).disabled && voice[id] ? "true" : "false");
+   }
+@@ -1592,7 +1593,7 @@ $("guide").addEventListener("click", () => post("way", "guide"));
+ $("background").addEventListener("click", goBehind);
+ $("answeronly").addEventListener("click", () => post("way", "answer"));
+ $("addonshow").addEventListener("click", () => post("addon-show"));
+-for (const id of ["wake", "speak"]) {
++for (const id of ["wake", "always", "speak"]) {
+   $(id).addEventListener("click", () => {
+     const on = $(id).getAttribute("aria-checked") !== "true";
+     post("switch", id + (on ? " on" : " off"));
